@@ -39,6 +39,18 @@ import {
 } from '../decorators/resolver.decorators';
 import { getParamsMetadata } from '../decorators/param.decorators';
 import { DATALOADER_METADATA, DataLoaderContext } from '../dataloader/context';
+import {
+  getGuards,
+  getInterceptors,
+  getParamMetadata,
+  type ParamMetadata as RouteParamMetadata,
+} from '@galaxy-stack/orbit-common';
+import {
+  GraphQLEnhancerRuntime,
+  applyCommonParameterDecorators,
+  resolveGraphQLEnhancerRuntime,
+  type GraphQLExecutionContext,
+} from '../module/graphql-enhancers';
 
 export interface SchemaGraphNode {
   name: string;
@@ -207,16 +219,84 @@ export class SchemaBuilder {
       description: metadata.options.description,
       deprecationReason: (metadata.options as any).deprecationReason,
       args: this.buildArgs(resolver.constructor, metadata.methodName),
-      resolve: async (root, args, context, info) => {
-        const params = this.resolveParams(resolver.constructor, metadata.methodName, {
-          root,
-          args,
-          context,
-          info,
-        });
-        return resolver[metadata.methodName](...params);
-      },
+      resolve: (root, args, context, info) =>
+        this.invokeResolver(resolver, metadata.methodName, { root, args, context, info }),
     };
+  }
+
+  /**
+   * True when the resolver method (or its class) carries @UseGuards() /
+   * @UseInterceptors() metadata. Used to decide whether an execution context
+   * must be created even outside GraphQLHandler.
+   */
+  private hasLocalEnhancers(resolverClass: any, methodName: string): boolean {
+    const proto = resolverClass?.prototype;
+    if (!proto) return false;
+    try {
+      return getGuards(proto, methodName).length > 0 || getInterceptors(proto, methodName).length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private hasCommonParams(resolverClass: any, methodName: string): boolean {
+    const proto = resolverClass?.prototype;
+    if (!proto) return false;
+    try {
+      return getParamMetadata(proto, methodName).length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Run global -> module -> class -> method guards/interceptors around one
+   * resolver call and resolve both GraphQL and Orbit/common parameter
+   * decorators (e.g. @Args, @CurrentUser, @Headers, @Req). When no enhancer
+   * applies, the resolver is invoked directly with zero context overhead.
+   */
+  private async invokeResolver(
+    resolver: any,
+    methodName: string,
+    graphqlCtx: { root: any; args: any; context: any; info: any },
+    runtime?: GraphQLEnhancerRuntime
+  ): Promise<any> {
+    const resolverClass = resolver.constructor;
+    const handler = resolverClass?.prototype?.[methodName] ?? resolver[methodName];
+    const hasLocal = this.hasLocalEnhancers(resolverClass, methodName);
+    const hasCommonParams = this.hasCommonParams(resolverClass, methodName);
+    const effectiveRuntime =
+      runtime ?? resolveGraphQLEnhancerRuntime(graphqlCtx.info, graphqlCtx.context, hasLocal || hasCommonParams);
+
+    const invoke = async (executionContext?: GraphQLExecutionContext) => {
+      const params = await this.resolveParams(resolverClass, methodName, graphqlCtx, executionContext);
+      return resolver[methodName](...params);
+    };
+
+    if (!effectiveRuntime) {
+      return invoke(undefined);
+    }
+
+    // Zero-overhead path: no guard/interceptor anywhere and no Orbit/common
+    // parameter decorators on this field — call the resolver directly.
+    if (!hasCommonParams && !effectiveRuntime.hasEnhancements(hasLocal)) {
+      return invoke(undefined);
+    }
+
+    return effectiveRuntime.run(
+      {
+        resolverClass,
+        methodName,
+        handler,
+        root: graphqlCtx.root,
+        args: graphqlCtx.args,
+        context: graphqlCtx.context,
+        info: graphqlCtx.info,
+        hasLocal,
+        hasCommonParams,
+      },
+      invoke
+    );
   }
 
   private buildSubscriptionConfig(
@@ -234,13 +314,12 @@ export class SchemaBuilder {
       description: metadata.options.description,
       args: this.buildArgs(resolver.constructor, metadata.methodName),
       subscribe: async (root, args, context, info) => {
-        const params = this.resolveParams(resolver.constructor, metadata.methodName, {
+        const iterator = await this.invokeResolver(resolver, metadata.methodName, {
           root,
           args,
           context,
           info,
         });
-        const iterator = await resolver[metadata.methodName](...params);
         if (!options.filter || !iterator) return iterator;
         return this.filterAsyncIterator(iterator, options.filter, args, context, info);
       },
@@ -394,20 +473,26 @@ export class SchemaBuilder {
     return result;
   }
 
-  private resolveParams(
+  private async resolveParams(
     resolverClass: any,
     methodName: string,
-    ctx: { root: any; args: any; context: any; info: any }
-  ): any[] {
+    ctx: { root: any; args: any; context: any; info: any },
+    executionContext?: GraphQLExecutionContext
+  ): Promise<any[]> {
     const paramsMetadata = getParamsMetadata(resolverClass, methodName);
     const paramTypes = Reflect.getMetadata('design:paramtypes', resolverClass.prototype, methodName) || [];
 
     const loaderMetadata: Map<number, string> =
       Reflect.getMetadata(DATALOADER_METADATA, resolverClass.prototype, methodName) || new Map();
 
+    const commonMetadata: RouteParamMetadata[] = executionContext
+      ? getParamMetadata(resolverClass.prototype, methodName)
+      : [];
+
     let maxIndex = paramTypes.length - 1;
     for (const param of paramsMetadata) maxIndex = Math.max(maxIndex, param.index);
     for (const [index] of loaderMetadata) maxIndex = Math.max(maxIndex, index);
+    for (const param of commonMetadata) maxIndex = Math.max(maxIndex, param.index);
     const params: any[] = new Array(Math.max(0, maxIndex + 1)).fill(undefined);
 
     const loadedArgs = ctx.args ?? {};
@@ -448,6 +533,13 @@ export class SchemaBuilder {
       if (loaderContext) {
         params[index] = loaderContext.getLoader(loaderName);
       }
+    }
+
+    // Orbit/common parameter decorators (@CurrentUser, @Req, @Headers, @Ip,
+    // @Session, createParamDecorator) resolved against the GraphQL execution
+    // context after guards have run (so e.g. request.user is populated).
+    if (executionContext && commonMetadata.length > 0) {
+      await applyCommonParameterDecorators(params, commonMetadata, executionContext);
     }
 
     return params;
@@ -589,15 +681,8 @@ export class SchemaBuilder {
             if (!existing) continue;
             const meta = (Reflect.getMetadata(RESOLVE_FIELD_METADATA, entry.resolver.constructor) || [])
               .find((m: ResolverMethodMetadata) => m.methodName === entry.methodName);
-            existing.resolve = async (root: any, args: any, context: any, info: any) => {
-              const params = this.resolveParams(entry.resolver.constructor, entry.methodName, {
-                root,
-                args,
-                context,
-                info,
-              });
-              return entry.resolver[entry.methodName](...params);
-            };
+            existing.resolve = (root: any, args: any, context: any, info: any) =>
+              this.invokeResolver(entry.resolver, entry.methodName, { root, args, context, info });
             if (meta) {
               const options = meta.options as any;
               if (options.description) existing.description = options.description;
