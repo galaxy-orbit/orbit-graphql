@@ -1,4 +1,4 @@
-import { GraphQLSchema, parse, validate, execute, subscribe } from 'graphql';
+import { GraphQLSchema, parse, validate, execute, subscribe, Kind, type OperationDefinitionNode } from 'graphql';
 
 export interface WebSocketServerOptions {
   schema: GraphQLSchema;
@@ -138,11 +138,34 @@ export class GraphQLWebSocketServer {
       const context = this.options.context
         ? await this.options.context({ request: new Request('ws://localhost'), socket })
         : {};
+      const contextValue = { ...connection.context, ...context };
+
+      const operation = this.getOperation(document, operationName);
+      if (operation && operation.operation !== 'subscription') {
+        // Legacy graphql-ws protocol supports queries/mutations over WS too.
+        const executed = await execute({
+          schema: this.schema,
+          document,
+          contextValue,
+          variableValues: variables,
+          operationName,
+        });
+        this.sendMessage(socket, {
+          type: GQL_DATA,
+          id: operationId,
+          payload: executed,
+        });
+        this.sendMessage(socket, {
+          type: GQL_COMPLETE,
+          id: operationId,
+        });
+        return;
+      }
 
       const result = await subscribe({
         schema: this.schema,
         document,
-        contextValue: { ...connection.context, ...context },
+        contextValue,
         variableValues: variables,
         operationName,
       });
@@ -194,6 +217,19 @@ export class GraphQLWebSocketServer {
         payload: { message: error.message },
       });
     }
+  }
+
+  private getOperation(
+    document: ReturnType<typeof parse>,
+    operationName?: string
+  ): OperationDefinitionNode | undefined {
+    const operations = document.definitions.filter(
+      (def): def is OperationDefinitionNode => def.kind === Kind.OPERATION_DEFINITION
+    );
+    if (operationName) {
+      return operations.find((op) => op.name?.value === operationName);
+    }
+    return operations[0];
   }
 
   private handleStop(socket: any, operationId: string): void {

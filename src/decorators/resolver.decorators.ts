@@ -116,16 +116,25 @@ export function Mutation(
 }
 
 export function Subscription(): MethodDecorator;
+export function Subscription(name: string): MethodDecorator;
 export function Subscription(options: SubscriptionOptions): MethodDecorator;
+export function Subscription(name: string, options: SubscriptionOptions): MethodDecorator;
 export function Subscription(typeFn: () => any, options?: SubscriptionOptions): MethodDecorator;
 export function Subscription(
-  typeOrOptions?: (() => any) | SubscriptionOptions,
+  typeOrNameOrOptions?: string | (() => any) | SubscriptionOptions,
   maybeOptions?: SubscriptionOptions
 ): MethodDecorator {
   return (target, propertyKey, descriptor) => {
-    const [typeFn, options] = typeof typeOrOptions === 'function'
-      ? [typeOrOptions, maybeOptions || {}]
-      : [undefined, typeOrOptions || {}];
+    let typeFn: (() => any) | undefined;
+    let options: SubscriptionOptions = {};
+    if (typeof typeOrNameOrOptions === 'string') {
+      options = { name: typeOrNameOrOptions, ...(maybeOptions || {}) };
+    } else if (typeof typeOrNameOrOptions === 'function') {
+      typeFn = typeOrNameOrOptions;
+      options = maybeOptions || {};
+    } else if (typeOrNameOrOptions) {
+      options = typeOrNameOrOptions;
+    }
 
     const existingSubscriptions: ResolverMethodMetadata[] = 
       Reflect.getMetadata(SUBSCRIPTION_METADATA, target.constructor) || [];

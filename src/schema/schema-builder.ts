@@ -14,6 +14,7 @@ import {
   GraphQLInputFieldConfig,
   GraphQLEnumType,
   GraphQLInterfaceType,
+  GraphQLScalarType,
   GraphQLType,
   GraphQLOutputType,
   GraphQLInputType,
@@ -21,9 +22,13 @@ import {
 import {
   OBJECT_TYPE_METADATA,
   INPUT_TYPE_METADATA,
+  INTERFACE_TYPE_METADATA,
+  ARGS_TYPE_METADATA,
+  ENUM_METADATA,
   FIELD_METADATA,
   type FieldMetadata,
 } from '../decorators/type.decorators';
+import { ID as OrbitID, Int as OrbitInt, Float as OrbitFloat } from '../scalars';
 import {
   RESOLVER_METADATA,
   QUERY_METADATA,
@@ -54,10 +59,53 @@ export interface SchemaGraph {
 
 const roots = new Set(['Query', 'Mutation', 'Subscription']);
 
+/**
+ * ISO-8601 DateTime scalar used for Date properties/arguments when no
+ * explicit typeFn is supplied.
+ */
+export const GraphQLDateTime = new GraphQLScalarType({
+  name: 'DateTime',
+  description: 'ISO-8601 date-time string',
+  serialize(value: any): string {
+    if (value instanceof Date) return value.toISOString();
+    if (typeof value === 'string' || typeof value === 'number') {
+      return new Date(value).toISOString();
+    }
+    return String(value);
+  },
+  parseValue(value: any): Date {
+    return value instanceof Date ? value : new Date(value);
+  },
+  parseLiteral(ast: any): Date | null {
+    if (ast && (ast.kind === 'StringValue' || ast.kind === 'IntValue')) {
+      return new Date(ast.value);
+    }
+    return null;
+  },
+});
+
+function isEnumType(type: any): boolean {
+  if (type === null || type === undefined) return false;
+  if (typeof type !== 'object' && typeof type !== 'function') return false;
+  try {
+    return Reflect.getMetadata(ENUM_METADATA, type) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+interface ResolveFieldEntry {
+  resolver: any;
+  methodName: string;
+}
+
 export class SchemaBuilder {
   private objectTypes: Map<any, GraphQLObjectType> = new Map();
   private inputTypes: Map<any, GraphQLInputObjectType> = new Map();
+  private enumTypes: Map<any, GraphQLEnumType> = new Map();
+  private interfaceTypes: Map<any, GraphQLInterfaceType> = new Map();
   private resolvers: any[] = [];
+  private resolveFields: Map<any, Map<string, ResolveFieldEntry>> = new Map();
 
   addResolver(resolver: any): void {
     this.resolvers.push(resolver);
@@ -94,6 +142,28 @@ export class SchemaBuilder {
         const fieldName = subscription.options.name || subscription.methodName;
         subscriptionFields[fieldName] = this.buildSubscriptionConfig(resolver, subscription);
       }
+
+      const resolveFields: ResolverMethodMetadata[] =
+        Reflect.getMetadata(RESOLVE_FIELD_METADATA, resolverClass) || [];
+      if (resolveFields.length > 0) {
+        const resolverMeta = Reflect.getMetadata(RESOLVER_METADATA, resolverClass);
+        const targetType = resolverMeta?.typeFunc ? resolverMeta.typeFunc() : undefined;
+        if (targetType) {
+          let byField = this.resolveFields.get(targetType);
+          if (!byField) {
+            byField = new Map();
+            this.resolveFields.set(targetType, byField);
+          }
+          for (const rf of resolveFields) {
+            const fieldName = (rf.options as any)?.name || rf.methodName;
+            byField.set(fieldName, { resolver, methodName: rf.methodName });
+          }
+          const objectMeta = Reflect.getMetadata(OBJECT_TYPE_METADATA, targetType);
+          if (objectMeta && !this.objectTypes.has(targetType)) {
+            this.buildObjectType(targetType);
+          }
+        }
+      }
     }
 
     const schemaConfig: any = {};
@@ -127,7 +197,10 @@ export class SchemaBuilder {
     resolver: any,
     metadata: ResolverMethodMetadata
   ): GraphQLFieldConfig<any, any> {
-    const returnType = this.getReturnType(metadata);
+    const returnType = this.applyOutputNullability(
+      this.getReturnType(metadata),
+      metadata.options as any
+    );
 
     return {
       type: returnType,
@@ -150,7 +223,10 @@ export class SchemaBuilder {
     resolver: any,
     metadata: ResolverMethodMetadata
   ): GraphQLFieldConfig<any, any> {
-    const returnType = this.getReturnType(metadata);
+    const returnType = this.applyOutputNullability(
+      this.getReturnType(metadata),
+      metadata.options as any
+    );
     const options = metadata.options as any;
 
     return {
@@ -164,10 +240,67 @@ export class SchemaBuilder {
           context,
           info,
         });
-        return resolver[metadata.methodName](...params);
+        const iterator = await resolver[metadata.methodName](...params);
+        if (!options.filter || !iterator) return iterator;
+        return this.filterAsyncIterator(iterator, options.filter, args, context, info);
       },
-      resolve: options.resolve || ((payload: any) => payload),
+      resolve: (payload: any, args: any, context: any, info: any) => {
+        if (typeof options.resolve === 'function') {
+          return options.resolve(payload, args, context, info);
+        }
+        return payload;
+      },
     };
+  }
+
+  /**
+   * Output root fields are non-null by default; `nullable: true` unwraps the
+   * NonNull wrapper. An explicit GraphQLNonNull supplied by the caller is
+   * always preserved.
+   */
+  private applyOutputNullability(type: GraphQLOutputType, options: any): GraphQLOutputType {
+    const base = type instanceof GraphQLNonNull ? type.ofType : type;
+    return options?.nullable === true ? base : new GraphQLNonNull(base as any);
+  }
+
+  private filterAsyncIterator(
+    iterator: AsyncIterator<any>,
+    filter: (payload: any, variables: any, context: any, info?: any) => boolean | Promise<boolean>,
+    args: any,
+    context: any,
+    info: any
+  ): AsyncIterator<any> {
+    const filtered: AsyncIterableIterator<any> = {
+      async next(): Promise<IteratorResult<any>> {
+        while (true) {
+          const result = await iterator.next();
+          if (result.done) return result;
+          let keep = false;
+          try {
+            keep = await filter(result.value, args, context, info);
+          } catch {
+            keep = false;
+          }
+          if (keep) return result;
+        }
+      },
+      async return(): Promise<IteratorResult<any>> {
+        if (typeof iterator.return === 'function') {
+          return iterator.return();
+        }
+        return { value: undefined, done: true };
+      },
+      async throw(error?: any): Promise<IteratorResult<any>> {
+        if (typeof iterator.throw === 'function') {
+          return iterator.throw(error);
+        }
+        throw error;
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+    return filtered;
   }
 
   private getReturnType(metadata: ResolverMethodMetadata): GraphQLOutputType {
@@ -182,27 +315,83 @@ export class SchemaBuilder {
     methodName: string
   ): Record<string, any> {
     const paramsMetadata = getParamsMetadata(resolverClass, methodName);
+    const paramTypes: any[] =
+      Reflect.getMetadata('design:paramtypes', resolverClass.prototype, methodName) || [];
     const args: Record<string, any> = {};
+    const handledIndexes = new Set<number>();
 
     for (const param of paramsMetadata) {
-      if (param.type === 'args' && param.options) {
-        const options = typeof param.options === 'string' 
-          ? { name: param.options }
-          : param.options;
-        
-        if (options.name) {
-          args[options.name] = {
-            type: options.type 
-              ? this.convertToGraphQLInputType(options.type())
-              : GraphQLString,
-            description: options.description,
-            defaultValue: options.defaultValue,
-          };
-        }
+      if (param.type !== 'args') continue;
+      handledIndexes.add(param.index);
+
+      if (param.options && typeof param.options !== 'string' && param.options.name) {
+        const options = param.options;
+        const argName = options.name as string;
+        const explicit = options.type ? options.type() : undefined;
+        const inferred = paramTypes[param.index];
+        const argType = explicit
+          ? this.convertToGraphQLInputType(explicit)
+          : inferred && inferred !== Object
+            ? this.convertToGraphQLInputType(inferred)
+            : GraphQLString;
+        const inputType = this.applyInputNullability(argType, options);
+        args[argName] = {
+          type: inputType,
+          description: options.description,
+          defaultValue: options.defaultValue,
+        };
+        continue;
+      }
+
+      // @Args() with no name (or a bare name) bound to an @ArgsType() class:
+      // expand the class fields as top-level GraphQL arguments.
+      const inferred = paramTypes[param.index];
+      if (inferred && inferred !== Object && Reflect.getMetadata(ARGS_TYPE_METADATA, inferred)) {
+        const expanded = this.buildArgsFromArgsType(inferred);
+        Object.assign(args, expanded);
+        continue;
+      }
+
+      // @Args('name') with no @ArgsType class: single argument from its name.
+      if (typeof param.options === 'string' && param.options.length > 0) {
+        const inputType = this.applyInputNullability(
+          inferred && inferred !== Object ? this.convertToGraphQLInputType(inferred) : GraphQLString,
+          {}
+        );
+        args[param.options] = { type: inputType };
       }
     }
 
     return args;
+  }
+
+  private applyInputNullability(type: GraphQLInputType, options: any): GraphQLInputType {
+    const base = type instanceof GraphQLNonNull ? type.ofType : type;
+    // Arguments are non-null by default; pass `nullable: true` to make them optional.
+    return options?.nullable === true ? (base as GraphQLInputType) : new GraphQLNonNull(base as any);
+  }
+
+  /** Expand an @ArgsType() class into argument configs (used by @Args() without a name). */
+  private buildArgsFromArgsType(argsType: any): Record<string, any> {
+    const fields: FieldMetadata[] = Reflect.getMetadata(FIELD_METADATA, argsType) || [];
+    const result: Record<string, any> = {};
+
+    for (const field of fields) {
+      const rawType = field.typeFn
+        ? this.convertToGraphQLInputType(field.typeFn())
+        : field.designType
+          ? this.convertToGraphQLInputType(field.designType)
+          : GraphQLString;
+      const name = field.name || field.propertyKey;
+      const type = field.nullable ? rawType : new GraphQLNonNull(rawType as any);
+      result[name] = {
+        type,
+        description: field.description,
+        defaultValue: field.defaultValue,
+      };
+    }
+
+    return result;
   }
 
   private resolveParams(
@@ -212,23 +401,31 @@ export class SchemaBuilder {
   ): any[] {
     const paramsMetadata = getParamsMetadata(resolverClass, methodName);
     const paramTypes = Reflect.getMetadata('design:paramtypes', resolverClass.prototype, methodName) || [];
-    const params: any[] = new Array(paramTypes.length).fill(undefined);
 
-    const loaderMetadata: Map<number, string> = 
+    const loaderMetadata: Map<number, string> =
       Reflect.getMetadata(DATALOADER_METADATA, resolverClass.prototype, methodName) || new Map();
+
+    let maxIndex = paramTypes.length - 1;
+    for (const param of paramsMetadata) maxIndex = Math.max(maxIndex, param.index);
+    for (const [index] of loaderMetadata) maxIndex = Math.max(maxIndex, index);
+    const params: any[] = new Array(Math.max(0, maxIndex + 1)).fill(undefined);
+
+    const loadedArgs = ctx.args ?? {};
 
     for (const param of paramsMetadata) {
       switch (param.type) {
-        case 'args':
-          if (param.options) {
-            const name = typeof param.options === 'string' 
-              ? param.options 
-              : param.options.name;
-            params[param.index] = name ? ctx.args[name] : ctx.args;
+        case 'args': {
+          const rawName = typeof param.options === 'string'
+            ? param.options
+            : param.options?.name;
+          const argName = rawName || (typeof param.options === 'object' ? param.options?.name : undefined);
+          if (argName) {
+            params[param.index] = loadedArgs[argName];
           } else {
-            params[param.index] = ctx.args;
+            params[param.index] = loadedArgs;
           }
           break;
+        }
         case 'context':
           if (typeof param.options === 'string') {
             params[param.index] = ctx.context[param.options];
@@ -256,49 +453,99 @@ export class SchemaBuilder {
     return params;
   }
 
+  private scalarType(type: any): GraphQLType | undefined {
+    if (type === String || type === 'String') return GraphQLString;
+    if (type === Number || type === 'Number') return GraphQLFloat;
+    if (type === Boolean || type === 'Boolean') return GraphQLBoolean;
+    if (type === Date) return GraphQLDateTime;
+    if (type === 'ID' || type === OrbitID || (typeof type === 'symbol' && type.description === 'ID')) return GraphQLID;
+    if (type === 'Int' || type === OrbitInt || (typeof type === 'symbol' && type.description === 'Int')) return GraphQLInt;
+    if (type === 'Float' || type === OrbitFloat || (typeof type === 'symbol' && type.description === 'Float')) return GraphQLFloat;
+    if (type && typeof type === 'object' && (typeof type.serialize === 'function' || typeof type.ofType !== 'undefined' || type.constructor?.name?.startsWith('GraphQL'))) {
+      return type as GraphQLType;
+    }
+    return undefined;
+  }
+
+  private buildEnumType(enumType: any): GraphQLEnumType {
+    if (this.enumTypes.has(enumType)) {
+      return this.enumTypes.get(enumType)!;
+    }
+    const meta = Reflect.getMetadata(ENUM_METADATA, enumType) || {};
+    const valuesMap: Record<string, { description?: string; deprecationReason?: string }> =
+      meta.valuesMap || {};
+    const values: Record<string, { value: any; description?: string; deprecationReason?: string }> = {};
+
+    for (const [key, val] of Object.entries(enumType)) {
+      if (typeof val === 'number' && !Number.isNaN(Number(key))) continue;
+      if (typeof val !== 'string' && typeof val !== 'number') continue;
+      values[key] = {
+        value: val,
+        description: valuesMap[key]?.description,
+        deprecationReason: valuesMap[key]?.deprecationReason,
+      };
+    }
+
+    const enumTypeDef = new GraphQLEnumType({
+      name: meta.name || enumType.name || 'OrbitEnum',
+      description: meta.description,
+      values,
+    });
+    this.enumTypes.set(enumType, enumTypeDef);
+    return enumTypeDef;
+  }
+
   private convertToGraphQLType(type: any): GraphQLType {
-    if (type === String) return GraphQLString;
-    if (type === Number) return GraphQLFloat;
-    if (type === Boolean) return GraphQLBoolean;
-    if (type === 'ID' || type?.name === 'ID') return GraphQLID;
-    if (type === 'Int') return GraphQLInt;
-    if (type === 'Float') return GraphQLFloat;
+    const scalar = this.scalarType(type);
+    if (scalar) return scalar;
 
     if (Array.isArray(type)) {
       return new GraphQLList(this.convertToGraphQLType(type[0]));
+    }
+
+    if (isEnumType(type)) {
+      return this.buildEnumType(type);
     }
 
     if (this.objectTypes.has(type)) {
       return this.objectTypes.get(type)!;
     }
 
-    const objectTypeMeta = Reflect.getMetadata(OBJECT_TYPE_METADATA, type);
-    if (objectTypeMeta) {
-      return this.buildObjectType(type);
+    if (typeof type === 'function') {
+      const objectTypeMeta = Reflect.getMetadata(OBJECT_TYPE_METADATA, type);
+      if (objectTypeMeta) {
+        return this.buildObjectType(type);
+      }
+      const interfaceMeta = Reflect.getMetadata(INTERFACE_TYPE_METADATA, type);
+      if (interfaceMeta) {
+        return this.buildInterfaceType(type);
+      }
     }
 
     return GraphQLString;
   }
 
   private convertToGraphQLInputType(type: any): GraphQLInputType {
-    if (type === String) return GraphQLString;
-    if (type === Number) return GraphQLFloat;
-    if (type === Boolean) return GraphQLBoolean;
-    if (type === 'ID' || type?.name === 'ID') return GraphQLID;
-    if (type === 'Int') return GraphQLInt;
-    if (type === 'Float') return GraphQLFloat;
+    const scalar = this.scalarType(type);
+    if (scalar) return scalar as GraphQLInputType;
 
     if (Array.isArray(type)) {
       return new GraphQLList(this.convertToGraphQLInputType(type[0]));
+    }
+
+    if (isEnumType(type)) {
+      return this.buildEnumType(type);
     }
 
     if (this.inputTypes.has(type)) {
       return this.inputTypes.get(type)!;
     }
 
-    const inputTypeMeta = Reflect.getMetadata(INPUT_TYPE_METADATA, type);
-    if (inputTypeMeta) {
-      return this.buildInputType(type);
+    if (typeof type === 'function') {
+      const inputTypeMeta = Reflect.getMetadata(INPUT_TYPE_METADATA, type);
+      if (inputTypeMeta) {
+        return this.buildInputType(type);
+      }
     }
 
     return GraphQLString;
@@ -315,13 +562,16 @@ export class SchemaBuilder {
     const objectType = new GraphQLObjectType({
       name: metadata.name,
       description: metadata.description,
+      interfaces: () => (metadata.interfaces || []).map((iface: any) => this.buildInterfaceType(iface)),
       fields: () => {
         const graphqlFields: Record<string, GraphQLFieldConfig<any, any>> = {};
 
         for (const field of fields) {
-          const fieldType = field.typeFn 
+          const fieldType = field.typeFn
             ? this.convertToGraphQLType(field.typeFn())
-            : GraphQLString;
+            : field.designType
+              ? this.convertToGraphQLType(field.designType)
+              : GraphQLString;
 
           graphqlFields[field.name || field.propertyKey] = {
             type: field.nullable ? fieldType : new GraphQLNonNull(fieldType) as any,
@@ -329,6 +579,36 @@ export class SchemaBuilder {
             deprecationReason: field.deprecationReason,
             resolve: (parent) => parent[field.propertyKey],
           };
+        }
+
+        // Attach methods decorated with @ResolveField() registered for this type.
+        const resolveEntries = this.resolveFields.get(type);
+        if (resolveEntries) {
+          for (const [fieldName, entry] of resolveEntries) {
+            const existing = graphqlFields[fieldName];
+            if (!existing) continue;
+            const meta = (Reflect.getMetadata(RESOLVE_FIELD_METADATA, entry.resolver.constructor) || [])
+              .find((m: ResolverMethodMetadata) => m.methodName === entry.methodName);
+            existing.resolve = async (root: any, args: any, context: any, info: any) => {
+              const params = this.resolveParams(entry.resolver.constructor, entry.methodName, {
+                root,
+                args,
+                context,
+                info,
+              });
+              return entry.resolver[entry.methodName](...params);
+            };
+            if (meta) {
+              const options = meta.options as any;
+              if (options.description) existing.description = options.description;
+              if (options.nullable === true && existing.type instanceof GraphQLNonNull) {
+                existing.type = existing.type.ofType;
+              }
+              if (options.complexity !== undefined) {
+                (existing as any).extensions = { ...(existing as any).extensions, complexity: options.complexity };
+              }
+            }
+          }
         }
 
         return graphqlFields;
@@ -354,9 +634,11 @@ export class SchemaBuilder {
         const graphqlFields: Record<string, GraphQLInputFieldConfig> = {};
 
         for (const field of fields) {
-          const fieldType = field.typeFn 
+          const fieldType = field.typeFn
             ? this.convertToGraphQLInputType(field.typeFn())
-            : GraphQLString;
+            : field.designType
+              ? this.convertToGraphQLInputType(field.designType)
+              : GraphQLString;
 
           graphqlFields[field.name || field.propertyKey] = {
             type: field.nullable ? fieldType : new GraphQLNonNull(fieldType) as any,
@@ -371,6 +653,38 @@ export class SchemaBuilder {
 
     this.inputTypes.set(type, inputType);
     return inputType;
+  }
+
+  private buildInterfaceType(type: any): GraphQLInterfaceType {
+    if (this.interfaceTypes.has(type)) {
+      return this.interfaceTypes.get(type)!;
+    }
+    const metadata = Reflect.getMetadata(INTERFACE_TYPE_METADATA, type);
+    const fields: FieldMetadata[] = Reflect.getMetadata(FIELD_METADATA, type) || [];
+
+    const interfaceType = new GraphQLInterfaceType({
+      name: metadata.name,
+      description: metadata.description,
+      fields: () => {
+        const graphqlFields: Record<string, GraphQLFieldConfig<any, any>> = {};
+        for (const field of fields) {
+          const fieldType = field.typeFn
+            ? this.convertToGraphQLType(field.typeFn())
+            : field.designType
+              ? this.convertToGraphQLType(field.designType)
+              : GraphQLString;
+          graphqlFields[field.name || field.propertyKey] = {
+            type: field.nullable ? fieldType : new GraphQLNonNull(fieldType) as any,
+            description: field.description,
+            deprecationReason: field.deprecationReason,
+          };
+        }
+        return graphqlFields;
+      },
+      resolveType: (value: any) => value?.__typename,
+    });
+    this.interfaceTypes.set(type, interfaceType);
+    return interfaceType;
   }
 
   /** Build a graph representation of the composed schema for devtools visualization. */
@@ -399,7 +713,11 @@ export class SchemaBuilder {
         : typeMap[name] instanceof GraphQLInputObjectType ? 'input'
         : 'type';
       const fields: Array<{ name: string; type: string }> = [];
-      if (type instanceof GraphQLObjectType || type instanceof GraphQLInputObjectType) {
+      if (
+        type instanceof GraphQLObjectType ||
+        type instanceof GraphQLInputObjectType ||
+        type instanceof GraphQLInterfaceType
+      ) {
         for (const [fieldName, field] of Object.entries(type.getFields())) {
           const fieldType = String(field.type).replace(/[[\]!]/g, '');
           fields.push({ name: fieldName, type: fieldType });
@@ -408,20 +726,26 @@ export class SchemaBuilder {
       nodes.push({ name, kind, fields });
     }
 
-    // edges: root type -> its top-level field's return type
+    // edges: root type -> its top-level field's return type + input arg types
     for (const rootName of roots) {
       const rootType = typeMap[rootName];
       if (!(rootType instanceof GraphQLObjectType)) continue;
       for (const [fieldName, field] of Object.entries(rootType.getFields())) {
         const returnType = String(field.type).replace(/[[\]!]/g, '');
-        if (!builtins.has(returnType)) {
+        if (!builtins.has(returnType) && typeMap[returnType]) {
           edges.push({ from: rootName, to: returnType, via: fieldName });
+        }
+        for (const arg of field.args ?? []) {
+          const argType = String(arg.type).replace(/[[\]!]/g, '');
+          if (typeMap[argType] instanceof GraphQLInputObjectType) {
+            edges.push({ from: rootName, to: argType, via: `${fieldName}(${arg.name})` });
+          }
         }
       }
     }
     void roots;
 
-    // object -> object relations (non-root)
+    // object -> object relations (non-root) + argument input type edges
     for (const node of nodes) {
       const type = typeMap[node.name];
       if (!(type instanceof GraphQLObjectType) || roots.has(node.name)) continue;
@@ -429,6 +753,12 @@ export class SchemaBuilder {
         const returnType = String(field.type).replace(/[[\]!]/g, '');
         if (!builtins.has(returnType) && typeMap[returnType]) {
           edges.push({ from: node.name, to: returnType, via: fieldName });
+        }
+        for (const arg of field.args ?? []) {
+          const argType = String(arg.type).replace(/[[\]!]/g, '');
+          if (typeMap[argType] instanceof GraphQLInputObjectType) {
+            edges.push({ from: node.name, to: argType, via: `${fieldName}(${arg.name})` });
+          }
         }
       }
     }

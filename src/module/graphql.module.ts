@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { Module, type DynamicModule } from '@galaxy-stack/orbit-core';
-import { GraphQLSchema, graphql, parse, validate, execute } from 'graphql';
+import { GraphQLSchema, GraphQLError, parse, validate, execute, specifiedRules } from 'graphql';
 import { SchemaBuilder } from '../schema/schema-builder';
 import { RESOLVER_METADATA } from '../decorators/resolver.decorators';
 import { DataLoaderContext, type DataLoaderFactory } from '../dataloader/context';
@@ -25,19 +25,36 @@ export interface GraphQLModuleOptions {
   formatError?: (error: any) => any;
   resolvers?: any[];
   loaders?: DataLoaderConfig;
+  /** Reserved for subscription transport options (graphql-ws). Accepted for config parity; transports are wired via createSubscriptionServer. */
+  subscriptions?: Record<string, any>;
 }
 
 export interface GraphQLModuleAsyncOptions {
   imports?: any[];
   useFactory: (...args: any[]) => Promise<GraphQLModuleOptions> | GraphQLModuleOptions;
   inject?: any[];
+  /** Resolver classes registered eagerly so they can be injected by the container. */
+  resolvers?: any[];
 }
 
-const GRAPHQL_OPTIONS = Symbol('GRAPHQL_OPTIONS');
+export const GRAPHQL_OPTIONS = Symbol('GRAPHQL_OPTIONS');
 export const GRAPHQL_SCHEMA = Symbol('GRAPHQL_SCHEMA');
 
 export class GraphQLModule {
-  private static schemaBuilder = new SchemaBuilder();
+  /** Builds a fresh schema builder for one module instance (never shared across apps). */
+  private static buildSchema(resolvers: any[]): GraphQLSchema {
+    const builder = new SchemaBuilder();
+    for (const resolver of resolvers) {
+      if (!resolver) continue;
+      if (typeof resolver === 'object') {
+        builder.addResolver(resolver);
+      } else if (typeof resolver === 'function') {
+        // Class supplied asynchronously via useFactory (not pre-registered as a provider).
+        builder.addResolver(new resolver());
+      }
+    }
+    return builder.build();
+  }
 
   static forRoot(options: GraphQLModuleOptions = {}): DynamicModule {
     const resolvers = options.resolvers || [];
@@ -55,15 +72,13 @@ export class GraphQLModule {
             ...options,
           },
         },
+        // Resolver classes are registered as providers so constructor
+        // dependencies are resolved through the DI container.
+        ...resolvers,
         {
           provide: GRAPHQL_SCHEMA,
-          useFactory: () => {
-            for (const resolver of resolvers) {
-              const instance = new resolver();
-              this.schemaBuilder.addResolver(instance);
-            }
-            return this.schemaBuilder.build();
-          },
+          useFactory: (...instances: any[]) => this.buildSchema(instances),
+          inject: resolvers.length > 0 ? resolvers : [],
         },
         {
           provide: 'GraphQLHandler',
@@ -73,11 +88,12 @@ export class GraphQLModule {
           inject: [GRAPHQL_SCHEMA, GRAPHQL_OPTIONS],
         },
       ],
-      exports: [GRAPHQL_SCHEMA, GRAPHQL_OPTIONS, 'GraphQLHandler'],
+      exports: [GRAPHQL_SCHEMA, GRAPHQL_OPTIONS, 'GraphQLHandler', ...resolvers],
     };
   }
 
   static forRootAsync(options: GraphQLModuleAsyncOptions): DynamicModule {
+    const resolvers = options.resolvers || [];
     return {
       module: GraphQLModule,
       global: true,
@@ -88,17 +104,14 @@ export class GraphQLModule {
           useFactory: options.useFactory,
           inject: options.inject || [],
         },
+        ...resolvers,
         {
           provide: GRAPHQL_SCHEMA,
-          useFactory: (opts: GraphQLModuleOptions) => {
-            const resolvers = opts.resolvers || [];
-            for (const resolver of resolvers) {
-              const instance = new resolver();
-              this.schemaBuilder.addResolver(instance);
-            }
-            return this.schemaBuilder.build();
+          useFactory: (schemaOpts: GraphQLModuleOptions, ...instances: any[]) => {
+            const registered = instances.length > 0 ? instances : (schemaOpts.resolvers || []);
+            return this.buildSchema(registered);
           },
-          inject: [GRAPHQL_OPTIONS],
+          inject: [GRAPHQL_OPTIONS, ...resolvers],
         },
         {
           provide: 'GraphQLHandler',
@@ -108,7 +121,7 @@ export class GraphQLModule {
           inject: [GRAPHQL_SCHEMA, GRAPHQL_OPTIONS],
         },
       ],
-      exports: [GRAPHQL_SCHEMA, GRAPHQL_OPTIONS, 'GraphQLHandler'],
+      exports: [GRAPHQL_SCHEMA, GRAPHQL_OPTIONS, 'GraphQLHandler', ...resolvers],
     };
   }
 }
@@ -156,27 +169,37 @@ export class GraphQLHandler {
       return new Response('Method Not Allowed', { status: 405 });
     }
 
+    let body: any;
     try {
-      const body = await request.json() as { query: string; variables?: any; operationName?: string };
-      const { query, variables, operationName } = body;
+      body = await request.json();
+    } catch {
+      return this.badRequest(new GraphQLError('Invalid JSON body: expected a JSON object with a "query" field.'));
+    }
 
-      const loaderContext = this.createLoaderContext();
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return this.badRequest(new GraphQLError('GraphQL request body must be a JSON object.'));
+    }
 
-      const userContext = this.options.context 
-        ? await this.options.context({ request })
-        : {};
+    const { query, variables, operationName } = body as { query?: unknown; variables?: any; operationName?: string };
+    if (typeof query !== 'string' || query.trim().length === 0) {
+      return this.badRequest(new GraphQLError('Must provide query string.'));
+    }
 
-      const context = {
-        request,
-        loaders: loaderContext,
-        ...userContext,
-      };
+    let document: ReturnType<typeof parse>;
+    try {
+      document = parse(query);
+    } catch (error: any) {
+      return this.badRequest(error);
+    }
 
-      const document = parse(query);
+    try {
+      // Security rules are added on top of the GraphQL specification rules;
+      // passing only custom rules would silently disable unknown-field /
+      // missing-argument / type validation.
       const validationErrors = validate(
         this.schema,
         document,
-        this.buildSecurityRules()
+        [...specifiedRules, ...this.buildSecurityRules()]
       );
 
       if (validationErrors.length > 0) {
@@ -190,6 +213,18 @@ export class GraphQLHandler {
           }
         ));
       }
+
+      const loaderContext = this.createLoaderContext();
+
+      const userContext = this.options.context
+        ? await this.options.context({ request })
+        : {};
+
+      const context = {
+        request,
+        loaders: loaderContext,
+        ...userContext,
+      };
 
       const result = await execute({
         schema: this.schema,
@@ -207,6 +242,8 @@ export class GraphQLHandler {
         headers: { 'Content-Type': 'application/json' },
       }));
     } catch (error: any) {
+      // Context factories and unexpected execution failures surface as a
+      // structured GraphQL error payload; keep 500 for true server faults.
       return this.wrap(new Response(
         JSON.stringify({
           errors: [this.formatError(error)],
@@ -217,6 +254,16 @@ export class GraphQLHandler {
         }
       ));
     }
+  }
+
+  private badRequest(error: any): Response {
+    return this.wrap(new Response(
+      JSON.stringify({ errors: [this.formatError(error)] }),
+      {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }
+    ));
   }
 
   private buildSecurityRules(): any[] {

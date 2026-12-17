@@ -6,9 +6,15 @@ export interface DataLoaderOptions<K, V> {
   batchScheduleFn?: (callback: () => void) => void;
 }
 
+interface BatchEntry<K, V> {
+  key: K;
+  resolve: (value: V) => void;
+  reject: (error: Error) => void;
+}
+
 export class DataLoader<K, V> {
   private cache: Map<string, Promise<V>> = new Map();
-  private batch: { key: K; resolve: (value: V) => void; reject: (error: Error) => void }[] = [];
+  private batch: BatchEntry<K, V>[] = [];
   private batchScheduled = false;
 
   private readonly batchFn: (keys: K[]) => Promise<(V | Error)[]>;
@@ -34,10 +40,12 @@ export class DataLoader<K, V> {
 
     const promise = new Promise<V>((resolve, reject) => {
       this.batch.push({ key, resolve, reject });
-      
+
       if (!this.batchScheduled) {
         this.batchScheduled = true;
-        this.batchScheduleFn(() => this.dispatchBatch());
+        this.batchScheduleFn(() => {
+          void this.dispatchBatch();
+        });
       }
     });
 
@@ -76,29 +84,51 @@ export class DataLoader<K, V> {
   }
 
   private async dispatchBatch(): Promise<void> {
+    // Snapshot the current queue. Requests that arrive while this dispatch is
+    // awaiting the batch function stay in `this.batch` and are picked up by
+    // the re-scheduled dispatch below (previously they were dropped/rejected).
     const batch = this.batch;
     this.batch = [];
     this.batchScheduled = false;
 
     if (batch.length === 0) return;
 
+    // Schedule another dispatch if new loads were queued while awaiting.
+    const scheduleFollowUp = () => {
+      if (this.batch.length > 0 && !this.batchScheduled) {
+        this.batchScheduled = true;
+        this.batchScheduleFn(() => {
+          void this.dispatchBatch();
+        });
+      }
+    };
+
     const keys = batch.map((item) => item.key);
 
     try {
       const batchSize = this.maxBatchSize;
       const chunks: K[][] = [];
-      
+
       for (let i = 0; i < keys.length; i += batchSize) {
         chunks.push(keys.slice(i, i + batchSize));
       }
 
       let resultIndex = 0;
       for (const chunk of chunks) {
-        const results = await this.batchFn(chunk);
+        let results: (V | Error)[];
+        try {
+          results = await this.batchFn(chunk);
+        } catch (error) {
+          for (let i = 0; i < chunk.length; i++) {
+            batch[resultIndex + i].reject(error as Error);
+          }
+          resultIndex += chunk.length;
+          continue;
+        }
 
-        if (results.length !== chunk.length) {
+        if (!Array.isArray(results) || results.length !== chunk.length) {
           const error = new Error(
-            `DataLoader batch function returned ${results.length} results for ${chunk.length} keys`
+            `DataLoader batch function returned ${Array.isArray(results) ? results.length : 0} results for ${chunk.length} keys`
           );
           for (let i = 0; i < chunk.length; i++) {
             batch[resultIndex + i].reject(error);
@@ -119,6 +149,8 @@ export class DataLoader<K, V> {
       for (const item of batch) {
         item.reject(error as Error);
       }
+    } finally {
+      scheduleFollowUp();
     }
   }
 }

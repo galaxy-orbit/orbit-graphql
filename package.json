@@ -1,51 +1,55 @@
 {
   "name": "@galaxy-stack/orbit-graphql",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "GraphQL module for Orbit framework",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
   "type": "module",
-  "scripts": {
-    "build": "bun build ./src/index.ts --outdir ./dist --target bun --packages external",
-    "dev": "bun --watch src/index.ts",
-    "typecheck": "tsc --noEmit",
-    "build:types": "bash scripts/build-types.sh",
-    "changeset": "changeset"
-  },
-  "peerDependencies": {
-    "graphql": "^16.0.0"
-  },
-  "dependencies": {
-    "@galaxy-stack/orbit-core": "^0.2.0",
-    "@galaxy-stack/orbit-common": "^0.1.13"
-  },
-  "devDependencies": {
-    "graphql": "^16.9.0",
-    "typescript": "^5.0.0",
-    "reflect-metadata": "^0.2.2",
-    "@changesets/cli": "^2.27.0",
-    "@types/bun": "latest"
-  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }
   },
+  "scripts": {
+    "build": "rm -rf ./dist && bun build ./src/index.ts --outdir ./dist --target bun --packages external",
+    "build:types": "bash scripts/build-types.sh",
+    "dev": "bun --watch src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "changeset": "changeset"
+  },
+  "dependencies": {
+    "@galaxy-stack/orbit-core": "^0.3.0",
+    "@galaxy-stack/orbit-common": "^0.2.0"
+  },
+  "devDependencies": {
+    "graphql": "^16.9.0",
+    "typescript": "^5.0.0",
+    "reflect-metadata": "^0.2.2",
+    "@changesets/cli": "^2.27.0",
+    "@types/bun": "latest",
+    "@types/node": "^22.0.0"
+  },
+  "peerDependencies": {
+    "graphql": "^16.0.0"
+  },
+  "author": "Orbit Team",
   "license": "MIT",
   "publishConfig": {
     "access": "public"
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/galaxy-orbit/orbit-graphql.git"
   },
+  "homepage": "https://galaxy-orbit-framework.vercel.app",
   "bugs": {
-    "url": "https://github.com/galaxy-orbit/orbit-cli/issues"
-  },
-  "homepage": "https://galaxy-orbit-framework.vercel.app"
+    "url": "https://github.com/galaxy-orbit/orbit-graphql/issues"
+  }
 }

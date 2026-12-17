@@ -11,6 +11,8 @@ export interface TypeOptions {
   name?: string;
   description?: string;
   isAbstract?: boolean;
+  /** Interface classes this object type implements (`@ObjectType({ interfaces: [Node] })`). */
+  interfaces?: any[];
 }
 
 export interface FieldOptions {
@@ -26,6 +28,8 @@ export interface FieldMetadata extends FieldOptions {
   propertyKey: string;
   typeFn?: () => any;
   isArray?: boolean;
+  /** Inferred runtime type from design:type when no explicit typeFn is given. */
+  designType?: any;
 }
 
 export function ObjectType(options?: TypeOptions): ClassDecorator;
@@ -58,7 +62,7 @@ export function InputType(
 
   return (target) => {
     Reflect.defineMetadata(INPUT_TYPE_METADATA, {
-      name: name ? `${name}Input` : `${target.name}Input`,
+      name: name || target.name,
       ...options,
     }, target);
   };
@@ -113,6 +117,7 @@ export function Field(
       propertyKey: propertyKey as string,
       typeFn,
       isArray,
+      designType,
       ...options,
     });
 

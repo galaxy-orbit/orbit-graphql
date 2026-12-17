@@ -22,8 +22,22 @@ export function depthLimit(maxDepth: number) {
       }
     }
 
-    const fragmentDepths = new Map<string, number>();
+    // Relative depth of each fragment (measured from depth 0). Caching the
+    // relative value keeps reuse at different nesting levels correct.
+    const fragmentRelativeDepths = new Map<string, number>();
     const visiting = new Set<string>();
+
+    const fragmentRelativeDepth = (name: string): number | undefined => {
+      const cached = fragmentRelativeDepths.get(name);
+      if (cached !== undefined) return cached;
+      const frag = definedFragments.get(name);
+      if (!frag || visiting.has(name)) return undefined;
+      visiting.add(name);
+      const relative = measureSelections(frag.selectionSet.selections, 0);
+      visiting.delete(name);
+      fragmentRelativeDepths.set(name, relative);
+      return relative;
+    };
 
     const measureSelections = (
       selections: readonly SelectionNode[],
@@ -38,21 +52,9 @@ export function depthLimit(maxDepth: number) {
         } else if (node.kind === Kind.INLINE_FRAGMENT) {
           deepest = Math.max(deepest, measureSelections(node.selectionSet.selections, depth));
         } else if (node.kind === Kind.FRAGMENT_SPREAD) {
-          const name = node.name.value;
-          if (visiting.has(name)) continue;
-          const frag = definedFragments.get(name);
-          if (!frag) continue;
-          const cached = fragmentDepths.get(name);
-          const fragDepth = cached !== undefined
-            ? cached
-            : (() => {
-                visiting.add(name);
-                const d = measureSelections(frag.selectionSet.selections, depth);
-                visiting.delete(name);
-                fragmentDepths.set(name, d);
-                return d;
-              })();
-          deepest = Math.max(deepest, fragDepth);
+          const relative = fragmentRelativeDepth(node.name.value);
+          if (relative === undefined) continue;
+          deepest = Math.max(deepest, depth + relative);
         }
       }
       return deepest;
@@ -105,8 +107,22 @@ export function complexityLimit(options: ComplexityOptions) {
       }
     }
 
-    const fragmentCosts = new Map<string, number>();
+    // Relative cost of each fragment at multiplier 1. Cost scales linearly with
+    // the multiplier, so reusing a fragment at any multiplier is exact.
+    const fragmentRelativeCosts = new Map<string, number>();
     const visiting = new Set<string>();
+
+    const fragmentRelativeCost = (name: string): number | undefined => {
+      const cached = fragmentRelativeCosts.get(name);
+      if (cached !== undefined) return cached;
+      const frag = definedFragments.get(name);
+      if (!frag || visiting.has(name)) return undefined;
+      visiting.add(name);
+      const relative = measureSelections(frag.selectionSet.selections, 1);
+      visiting.delete(name);
+      fragmentRelativeCosts.set(name, relative);
+      return relative;
+    };
 
     const measureSelections = (
       selections: readonly SelectionNode[],
@@ -118,12 +134,9 @@ export function complexityLimit(options: ComplexityOptions) {
           const field = node as FieldNode;
           if (field.name.value === '__typename') continue;
           const cost = fieldCosts[field.name.value] ?? defaultFieldCost;
-          const isList = Boolean(field.selectionSet) &&
-            (listFactors[field.name.value] ?? defaultListFactor);
           const factor = field.selectionSet
             ? (listFactors[field.name.value] ?? defaultListFactor)
             : 1;
-          void isList;
           const childCost = field.selectionSet
             ? measureSelections(field.selectionSet.selections, multiplier * factor)
             : 0;
@@ -131,21 +144,10 @@ export function complexityLimit(options: ComplexityOptions) {
         } else if (node.kind === Kind.INLINE_FRAGMENT) {
           total += measureSelections(node.selectionSet.selections, multiplier);
         } else if (node.kind === Kind.FRAGMENT_SPREAD) {
-          const name = node.name.value;
-          if (visiting.has(name)) continue;
-          const frag = definedFragments.get(name);
-          if (!frag) continue;
-          const cached = fragmentCosts.get(name);
-          const fragCost = cached !== undefined
-            ? cached
-            : (() => {
-                visiting.add(name);
-                const c = measureSelections(frag.selectionSet.selections, multiplier);
-                visiting.delete(name);
-                fragmentCosts.set(name, c);
-                return c;
-              })();
-          total += fragCost;
+          const relative = fragmentRelativeCost(node.name.value);
+          if (relative !== undefined) {
+            total += relative * multiplier;
+          }
         }
       }
       return total;

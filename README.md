@@ -10,9 +10,6 @@ Part of the [Orbit framework](https://github.com/galaxy-orbit/packages) — a Ne
 ```bash
 bun add @galaxy-stack/orbit-graphql
 ```
-
-# @galaxy-stack/orbit-graphql
-
 ## Mô tả
 Module GraphQL cho Orbit với code-first approach, DataLoader support và WebSocket subscriptions.
 
@@ -164,8 +161,15 @@ class User {
 
 ## Guards & Interceptors
 
+> **Caveat:** `GraphQLHandler` executes the schema directly and does **not** run
+> core `@UseGuards()` or `@UseInterceptors()` for resolver methods. The decorators
+> are accepted for parity, but authorization must be enforced inside the resolver,
+> the `context` factory, or the subscription `onConnect` hook. See the
+> [GraphQL package docs](https://galaxy-orbit-framework.vercel.app/packages/graphql)
+> for the recommended patterns.
+
 ```typescript
-@UseGuards(GqlAuthGuard)
+@UseGuards(GqlAuthGuard) // metadata only — not executed by GraphQLHandler
 @Resolver()
 class ProtectedResolver {
   @Query(() => String)
